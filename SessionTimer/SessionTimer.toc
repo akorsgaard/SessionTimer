@@ -1,10 +1,10 @@
 ## Interface: 120105, 16001
-## Title: GoldRush
+## Title: SessionTimer
 ## Notes: Gold-per-hour farming tracker priced with Oribos Exchange (vendor price fallback). Retail / WoW Forever only.
 ## Author: Gegalfo
-## Version: 1.1.0
+## Version: 1.2.2
 ## OptionalDeps: OribosExchange
-## SavedVariables: GoldRushDB
+## SavedVariables: SessionTimerDB
 ## IconTexture: Interface\Icons\INV_Misc_Coin_01
 
-GoldRush.lua
+SessionTimer.lua

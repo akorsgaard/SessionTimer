@@ -1,4 +1,4 @@
--- GoldRush: farming gold/hour tracker priced via Oribos Exchange (Retail only).
+-- SessionTimer (formerly GoldRush): farming gold/hour tracker priced via Oribos Exchange (Retail / WoW Forever only).
 local ADDON = ...
 
 local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
@@ -12,6 +12,7 @@ local defaults = {
     shown = true,
     flyout = false,        -- is the side panel open
     tab = "recent",        -- "recent" or "history"
+    mobsOnly = false,      -- true: only count loot from mobs/bosses (mail is always excluded)
     history = {},          -- last HISTORY_MAX finished sessions, newest first
 }
 local db
@@ -37,11 +38,19 @@ local function QueryOE(item)
     return realm, region
 end
 
+local BIND_ON_PICKUP = (Enum and Enum.ItemBind and Enum.ItemBind.OnAcquire) or 1
+
 -- returns unitPriceCopper, sourceLabel
 local function UnitPrice(link)
-    local _, _, quality, _, _, _, _, _, _, _, sell = GetItemInfo(link)
+    -- GetItemInfo: 1 name, 3 quality, 11 sellPrice, 14 bindType
+    local name, _, quality, _, _, _, _, _, _, _, sell, _, _, bindType = GetItemInfo(link)
+    -- Item data not cached yet: don't guess a price, it is looked up again on the next refresh.
+    if not name then return 0, "loading" end
     sell = sell or 0
-    if quality == nil or quality >= db.minQuality then
+    -- Bind on pickup items can't be auctioned, so any market data for them (e.g. from before
+    -- the item was made BoP) is stale: always use the vendor price.
+    if bindType == BIND_ON_PICKUP then return sell, "vendor (BoP)" end
+    if quality >= db.minQuality then
         local realm, region = QueryOE(link)
         local first, second = realm, region
         local l1, l2 = "OE realm", "OE region"
@@ -216,7 +225,7 @@ local BACKDROP = { bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
                    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
                    edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } }
 
-local f = CreateFrame("Frame", "GoldRushFrame", UIParent, "BackdropTemplate")
+local f = CreateFrame("Frame", "SessionTimerFrame", UIParent, "BackdropTemplate")
 f:SetSize(260, 180)
 f:SetMovable(true); f:EnableMouse(true); f:RegisterForDrag("LeftButton")
 f:SetClampedToScreen(true)
@@ -227,7 +236,7 @@ f:SetBackdrop(BACKDROP)
 f:SetBackdropColor(0, 0, 0, 0.8)
 
 local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-title:SetPoint("TOPLEFT", 10, -8); title:SetText("GoldRush")
+title:SetPoint("TOPLEFT", 10, -8); title:SetText("SessionTimer")
 local source = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 source:SetPoint("TOPRIGHT", -10, -9)
 
@@ -511,6 +520,54 @@ end)
 f:SetScript("OnSizeChanged", function() UpdateFlyoutSize(); Refresh() end)
 
 ---------------------------------------------------------------------
+-- Loot source filtering: mail never counts; optionally only loot from mobs/bosses counts
+---------------------------------------------------------------------
+local LOOT_GRACE = 2   -- seconds a loot chat line may arrive after the loot window closed
+local MAIL_GRACE = 1   -- same for the mailbox
+local lootState = { open = false, creature = false, closedAt = -100 }
+local mailState = { open = false, closedAt = -100 }
+
+-- Loot sources are GUIDs like "Creature-0-1234-0-5678-1234-0000A1B2C3"; the first part is the type.
+-- Only a *known* non-creature source (GameObject, Item, ...) counts as "not a mob". If the source
+-- can't be read (restricted or missing data) we allow it rather than silently counting nothing.
+local function SourceIsCreature(guid)
+    if type(guid) ~= "string" or (issecretvalue and issecretvalue(guid)) then return true end
+    local kind = guid:match("^(%a+)%-")
+    return kind == nil or kind == "Creature" or kind == "Vehicle"
+end
+
+local function WindowHasCreature()
+    if not (GetNumLootItems and GetLootSourceInfo) then return true end
+    local sawSource = false
+    for slot = 1, (GetNumLootItems() or 0) do
+        local info = { GetLootSourceInfo(slot) }   -- guid1, quantity1, guid2, quantity2, ...
+        for i = 1, #info, 2 do
+            sawSource = true
+            if SourceIsCreature(info[i]) then return true end
+        end
+    end
+    return not sawSource   -- nothing to inspect (already looted): assume it was a mob
+end
+
+local function BeginLoot()
+    if not lootState.open then lootState.open, lootState.creature = true, false end
+    if not lootState.creature and WindowHasCreature() then lootState.creature = true end
+end
+
+local function MailActive()
+    if mailState.open or (MailFrame and MailFrame:IsShown()) then return true end
+    return GetTime() - mailState.closedAt < MAIL_GRACE
+end
+
+-- Should a loot / money chat line right now be counted?
+local function LootCounts()
+    if MailActive() then return false end
+    if not db.mobsOnly then return true end
+    if lootState.open then return lootState.creature end
+    return lootState.creature and (GetTime() - lootState.closedAt) < LOOT_GRACE
+end
+
+---------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------
 local ev = CreateFrame("Frame")
@@ -519,14 +576,17 @@ ev:RegisterEvent("PLAYER_LOGOUT")
 ev:RegisterEvent("CHAT_MSG_LOOT")
 ev:RegisterEvent("CHAT_MSG_MONEY")
 ev:RegisterEvent("QUEST_TURNED_IN")
+for _, name in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED" }) do
+    pcall(ev.RegisterEvent, ev, name)
+end
 ev:SetScript("OnEvent", function(_, event, arg1, ...)
     if event == "ADDON_LOADED" then
         if arg1 ~= ADDON then return end
-        GoldRushDB = GoldRushDB or {}
-        db = GoldRushDB
+        SessionTimerDB = SessionTimerDB or {}
+        db = SessionTimerDB
         -- migrate older saved layouts
         if db.sizes and not db.size then db.size = db.sizes.compact end
-        db.sizes, db.showRecent = nil, nil
+        db.sizes, db.showRecent, db.sources = nil, nil, nil
         for k, v in pairs(defaults) do
             if db[k] == nil then
                 if type(v) == "table" then
@@ -561,6 +621,17 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
                 items = session.items, recent = session.recent,
             }
         end
+    elseif event == "LOOT_READY" then
+        lootState.open = false   -- a new loot window starts
+        BeginLoot()
+    elseif event == "LOOT_OPENED" then
+        BeginLoot()
+    elseif event == "LOOT_CLOSED" then
+        lootState.open, lootState.closedAt = false, GetTime()
+    elseif event == "MAIL_SHOW" then
+        mailState.open = true
+    elseif event == "MAIL_CLOSED" then
+        mailState.open, mailState.closedAt = false, GetTime()
     elseif not session.running then
         return
     elseif event == "QUEST_TURNED_IN" then
@@ -569,6 +640,8 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         if type(money) == "number" and money > 0 then session.quests = session.quests + money end
     elseif issecretvalue and issecretvalue(arg1) then
         return -- restricted client text; can't be parsed
+    elseif (event == "CHAT_MSG_LOOT" or event == "CHAT_MSG_MONEY") and not LootCounts() then
+        return -- not loot from a mob/boss (mail, gathering, quest reward, ...)
     elseif event == "CHAT_MSG_LOOT" then
         local link, count = ParseLoot(arg1)
         if not link then return end
@@ -589,14 +662,15 @@ end)
 ---------------------------------------------------------------------
 -- Slash commands
 ---------------------------------------------------------------------
-local function say(msg) print("|cffffd100GoldRush:|r " .. msg) end
+local function say(msg) print("|cffffd100SessionTimer:|r " .. msg) end
 
 local function TogglePanel(which)
     if db.flyout and db.tab == which then SetFlyout(false) else SetFlyout(true, which) end
 end
 
-SLASH_GOLDRUSH1, SLASH_GOLDRUSH2 = "/goldrush", "/gr"
-SlashCmdList.GOLDRUSH = function(input)
+-- "/gr" is kept from the old name (GoldRush) so existing habits keep working
+SLASH_SESSIONTIMER1, SLASH_SESSIONTIMER2, SLASH_SESSIONTIMER3 = "/sessiontimer", "/st", "/gr"
+SlashCmdList.SESSIONTIMER = function(input)
     local cmd, rest = input:match("^(%S*)%s*(.-)$")
     cmd = cmd:lower()
     if cmd == "start" then Start(); say("started")
@@ -610,6 +684,13 @@ SlashCmdList.GOLDRUSH = function(input)
     elseif cmd == "hide" then db.shown = false; f:Hide()
     elseif cmd == "source" and (rest == "realm" or rest == "region") then
         db.source = rest; say("price source: OE " .. rest)
+    elseif cmd == "sources" and (rest == "mobs" or rest == "any") then
+        db.mobsOnly = (rest == "mobs")
+        say(db.mobsOnly and "counting loot from mobs and bosses only (mail excluded)"
+            or "counting all loot except mail")
+    elseif cmd == "sources" then
+        say("loot counted: " .. (db.mobsOnly and "mobs and bosses only" or "everything except mail")
+            .. "  (change with /st sources mobs|any)")
     elseif cmd == "quality" and tonumber(rest) then
         db.minQuality = tonumber(rest)
         say("items below quality " .. rest .. " use vendor price (0 poor, 1 common, 2 uncommon ...)")
@@ -617,12 +698,12 @@ SlashCmdList.GOLDRUSH = function(input)
         -- Debug: dump what Oribos Exchange returns so the connection can be verified.
         if not HasOE() then say("OEMarketInfo not found. Is Oribos Exchange installed and enabled?") return end
         local item = tonumber(rest) or rest
-        if item == "" then say("usage: /gr oe <itemID or item link>") return end
+        if item == "" then say("usage: /st oe <itemID or item link>") return end
         local t = {}
         local ok, err = pcall(_G.OEMarketInfo, item, t)
         say("OEMarketInfo ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
         for k, v in pairs(t) do say("  " .. tostring(k) .. " = " .. tostring(v)) end
     else
-        say("/gr start | stop | reset | show | hide | recent | history [clear] | source realm|region | quality <0-5> | oe <item>")
+        say("/st start | stop | reset | show | hide | recent | history [clear] | source realm|region | sources mobs|any | quality <0-5> | oe <item>")
     end
 end
