@@ -526,6 +526,13 @@ local LOOT_GRACE = 2   -- seconds a loot chat line may arrive after the loot win
 local MAIL_GRACE = 1   -- same for the mailbox
 local lootState = { open = false, creature = false, closedAt = -100 }
 local mailState = { open = false, closedAt = -100 }
+-- MAIL_CLOSED no longer fires on modern clients (removed in 10.0); closing the mailbox is
+-- reported by PLAYER_INTERACTION_MANAGER_FRAME_HIDE with this type instead.
+local MAIL_INTERACTION = (Enum and Enum.PlayerInteractionType and Enum.PlayerInteractionType.MailInfo) or 17
+
+local function MailClosed()
+    if mailState.open then mailState.open, mailState.closedAt = false, GetTime() end
+end
 
 -- Loot sources are GUIDs like "Creature-0-1234-0-5678-1234-0000A1B2C3"; the first part is the type.
 -- Only a *known* non-creature source (GameObject, Item, ...) counts as "not a mob". If the source
@@ -576,7 +583,8 @@ ev:RegisterEvent("PLAYER_LOGOUT")
 ev:RegisterEvent("CHAT_MSG_LOOT")
 ev:RegisterEvent("CHAT_MSG_MONEY")
 ev:RegisterEvent("QUEST_TURNED_IN")
-for _, name in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED" }) do
+for _, name in ipairs({ "LOOT_READY", "LOOT_OPENED", "LOOT_CLOSED", "MAIL_SHOW", "MAIL_CLOSED",
+                        "PLAYER_INTERACTION_MANAGER_FRAME_HIDE", "PLAYER_ENTERING_WORLD" }) do
     pcall(ev.RegisterEvent, ev, name)
 end
 ev:SetScript("OnEvent", function(_, event, arg1, ...)
@@ -623,6 +631,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         end
     elseif event == "LOOT_READY" then
         lootState.open = false   -- a new loot window starts
+        mailState.open = false   -- safety net: a missed close event must never block real loot
         BeginLoot()
     elseif event == "LOOT_OPENED" then
         BeginLoot()
@@ -630,8 +639,12 @@ ev:SetScript("OnEvent", function(_, event, arg1, ...)
         lootState.open, lootState.closedAt = false, GetTime()
     elseif event == "MAIL_SHOW" then
         mailState.open = true
-    elseif event == "MAIL_CLOSED" then
-        mailState.open, mailState.closedAt = false, GetTime()
+    elseif event == "MAIL_CLOSED" then   -- older clients only
+        MailClosed()
+    elseif event == "PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
+        if arg1 == MAIL_INTERACTION then MailClosed() end
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        mailState.open = false   -- no mailbox survives a loading screen
     elseif not session.running then
         return
     elseif event == "QUEST_TURNED_IN" then
